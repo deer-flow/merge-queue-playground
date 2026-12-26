@@ -1,0 +1,26 @@
+name: Combination CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+jobs:
+  compatibility-test:
+    name: compatibility-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - name: Record exact tested revision
+        run: |
+          git rev-parse HEAD
+          cat capacity.txt demand.txt
+      - name: Allow time to enqueue both demo PRs
+        if: github.event_name == 'merge_group'
+        run: sleep 60
+      - name: Test actual combination
+        run: python3 -m unittest -v

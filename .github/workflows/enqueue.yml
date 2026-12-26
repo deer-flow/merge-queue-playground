@@ -1,0 +1,40 @@
+name: Demo enqueue request
+on:
+  pull_request_target:
+    types: [labeled]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  enqueue:
+    # Demo only: only the owner can request automation on the two fixed branches.
+    # No checkout or execution of PR-controlled code in this privileged job.
+    if: >-
+      github.repository == 'deer-flow/merge-queue-playground' &&
+      github.event.sender.id == 1246139 &&
+      github.event.label.name == 'merge-ready' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      (github.event.pull_request.head.ref == 'demo/lower-capacity' ||
+       github.event.pull_request.head.ref == 'demo/raise-demand') &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+      PR_ID: ${{ github.event.pull_request.node_id }}
+    steps:
+      - name: Verify current authorization and enqueue exact head
+        shell: bash
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          jq -e --arg sha "$EXPECTED_HEAD" --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .draft == false and .head.sha == $sha and
+            .head.repo.full_name == $repo and .base.ref == "main" and
+            any(.labels[]; .name == "merge-ready") and
+            (any(.labels[]; .name == "hold" or .name == "do-not-merge") | not)
+          ' <<<"$pr" >/dev/null
+          gh api graphql -f query='mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id}}}' -f id="$PR_ID" -f head="$EXPECTED_HEAD"
