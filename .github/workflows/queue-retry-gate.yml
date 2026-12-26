@@ -1,0 +1,104 @@
+name: Merge queue retry gate
+on:
+  workflow_run:
+    workflows: ["Combination CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of an actual completed Combination CI run to reconcile
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  reconcile:
+    if: github.repository == 'deer-flow/merge-queue-playground'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      # Metadata-only job. The separate required compatibility-test still runs.
+      - name: Reconcile exact commit status from trusted CI evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || exit 1
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .repository.full_name == $repo and .head_repository.full_name == $repo and
+            .workflow_id == 469298703 and .path == ".github/workflows/ci.yml" and
+            .status == "completed"
+          ' <<<"$run" >/dev/null
+          event=$(jq -er .event <<<"$run")
+          result=$(jq -er .conclusion <<<"$run")
+          sha=$(jq -er .head_sha <<<"$run")
+          branch=$(jq -er .head_branch <<<"$run")
+          started=$(jq -er .created_at <<<"$run")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          context=merge-queue-retry-gate
+          url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          set_status() {
+            local target=$1 state=$2 description=$3
+            [[ "$target" =~ ^[0-9a-f]{40}$ ]] || return 1
+            current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$target/status" --jq '.statuses[] | select(.context=="merge-queue-retry-gate") | .state' | head -1)
+            # A confirmed failure for an immutable PR head stays red. Re-running
+            # an old ordinary PR CI must not erase a real queue failure.
+            if [[ "$current" == failure && "$state" == success ]]; then
+              echo "Retaining failure for $target"; return 0
+            fi
+            if [[ "$current" == "$state" ]]; then
+              echo "Status already $state for $target"; return 0
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$target" \
+              -f state="$state" -f context="$context" -f description="$description" -f target_url="$url" \
+              --jq '{context,state,description,target_url,creator:.creator.login}'
+          }
+          if [[ "$event" == pull_request && "$result" == success ]]; then
+            number=$(jq -er '.pull_requests | select(length==1) | .[0].number' <<<"$run") || exit 0
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
+              .state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and .head.sha==$sha
+            ' <<<"$pr" >/dev/null || exit 0
+            set_status "$sha" success 'No confirmed merge queue failure on this head'
+          elif [[ "$event" == merge_group ]]; then
+            [[ "$branch" =~ ^gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]] || exit 0
+            number="${BASH_REMATCH[1]}"
+            if [[ "$result" == success ]]; then
+              set_status "$sha" success 'Combination CI passed'
+            elif [[ "$result" == failure ]]; then
+              # The failed combination itself must not receive a passing gate.
+              set_status "$sha" failure 'Combination CI failed'
+              # Demo-only: #2 has a known exact immutable original head. Do not
+              # infer production PR head from a queue SHA or update a newer head.
+              [[ "$number" == 2 ]] || exit 0
+              known=c319f0fce564b70e78c249b04e9a0a23e9ec6f9a
+              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/2")
+              jq -e --arg sha "$known" --arg repo "$GITHUB_REPOSITORY" '
+                .state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and
+                .head.ref=="demo/raise-demand" and .head.sha==$sha
+              ' <<<"$pr" >/dev/null || exit 0
+              for _ in $(seq 1 12); do
+                ev=$(gh api graphql -f query='query {repository(owner:"deer-flow",name:"merge-queue-playground"){pullRequest(number:2){timelineItems(last:20,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}')
+                if jq -e --arg started "$started" '
+                  .data.repository.pullRequest.timelineItems.nodes as $e |
+                  ($e|length)>=2 and
+                  $e[-2].__typename=="AddedToMergeQueueEvent" and $e[-2].createdAt<=$started and
+                  $e[-1].__typename=="RemovedFromMergeQueueEvent" and $e[-1].createdAt>=$started and
+                  $e[-1].reason=="failed_checks"
+                ' <<<"$ev" >/dev/null; then
+                  # Re-read the current head immediately before writing.
+                  [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/2" --jq .head.sha)" == "$known" ]] || exit 0
+                  set_status "$known" failure 'Merge Queue failed; update branch or submit a fix'
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo 'No unambiguous failed_checks removal; leaving PR head unchanged.'
+            fi
+          fi
