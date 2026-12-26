@@ -31,7 +31,7 @@ jobs:
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || exit 1
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
           jq -e --arg repo "$GITHUB_REPOSITORY" '
-            .repository.full_name == $repo and .head_repository.full_name == $repo and
+            .repository.full_name == $repo and .head_repository.id != null and
             .workflow_id == 469298703 and .path == ".github/workflows/ci.yml" and
             .status == "completed"
           ' <<<"$run" >/dev/null
@@ -60,13 +60,27 @@ jobs:
               --jq '{context,state,description,target_url,creator:.creator.login}'
           }
           if [[ "$event" == pull_request && "$result" == success ]]; then
-            number=$(jq -er '.pull_requests | select(length==1) | .[0].number' <<<"$run") || exit 0
+            # The API deliberately leaves pull_requests empty for fork runs.
+            # Resolve only a unique open PR against main, matching the run's
+            # authoritative head repository ID, ref and exact immutable SHA.
+            head_owner=$(jq -er .head_repository.owner.login <<<"$run")
+            head_repo_id=$(jq -er .head_repository.id <<<"$run")
+            [[ "$head_owner" =~ ^[A-Za-z0-9-]+$ && "$head_repo_id" =~ ^[0-9]+$ ]] || exit 1
+            prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base=main -f head="$head_owner:$branch" --paginate --slurp)
+            number=$(jq -er --arg sha "$sha" --arg ref "$branch" --argjson id "$head_repo_id" '
+              [.[][] | select(.state=="open" and .base.ref=="main" and
+                .head.repo.id==$id and .head.ref==$ref and .head.sha==$sha)]
+              | select(length==1) | .[0].number
+            ' <<<"$prs") || exit 0
             pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
-            jq -e --arg sha "$sha" --arg repo "$GITHUB_REPOSITORY" '
-              .state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and .head.sha==$sha
+            jq -e --arg sha "$sha" --arg ref "$branch" --argjson id "$head_repo_id" '
+              .state=="open" and .base.ref=="main" and .head.repo.id==$id and
+              .head.ref==$ref and .head.sha==$sha
             ' <<<"$pr" >/dev/null || exit 0
             set_status "$sha" success 'No confirmed merge queue failure on this head'
           elif [[ "$event" == merge_group ]]; then
+            [[ "$(jq -er .head_repository.full_name <<<"$run")" == "$GITHUB_REPOSITORY" ]] || exit 1
             [[ "$branch" =~ ^gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]] || exit 0
             number="${BASH_REMATCH[1]}"
             if [[ "$result" == success ]]; then
@@ -74,17 +88,22 @@ jobs:
             elif [[ "$result" == failure ]]; then
               # The failed combination itself must not receive a passing gate.
               set_status "$sha" failure 'Combination CI failed'
-              # Demo-only: #2 has a known exact immutable original head. Do not
-              # infer production PR head from a queue SHA or update a newer head.
-              [[ "$number" == 2 ]] || exit 0
-              known=c319f0fce564b70e78c249b04e9a0a23e9ec6f9a
-              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/2")
-              jq -e --arg sha "$known" --arg repo "$GITHUB_REPOSITORY" '
+              # Demo-only immutable head allowlist: one same-repo PR and one
+              # genuine fork PR. Production must bind each queue attempt to its
+              # original head with independent verified evidence.
+              case "$number" in
+                2) known=c319f0fce564b70e78c249b04e9a0a23e9ec6f9a; source_repo=deer-flow/merge-queue-playground; source_ref=demo/raise-demand ;;
+                6) known=5fb0a60160ff068c9f9d821cfd7744272af24701; source_repo=zhfeng/merge-queue-playground; source_ref=demo/fork-raise-demand ;;
+                *) exit 0 ;;
+              esac
+              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+              jq -e --arg sha "$known" --arg repo "$source_repo" --arg ref "$source_ref" '
                 .state=="open" and .base.ref=="main" and .head.repo.full_name==$repo and
-                .head.ref=="demo/raise-demand" and .head.sha==$sha
+                .head.ref==$ref and .head.sha==$sha
               ' <<<"$pr" >/dev/null || exit 0
               for _ in $(seq 1 12); do
-                ev=$(gh api graphql -f query='query {repository(owner:"deer-flow",name:"merge-queue-playground"){pullRequest(number:2){timelineItems(last:20,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}')
+                # shellcheck disable=SC2016
+                ev=$(gh api graphql -f query='query($num:Int!) {repository(owner:"deer-flow",name:"merge-queue-playground"){pullRequest(number:$num){timelineItems(last:20,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}' -F num="$number")
                 if jq -e --arg started "$started" '
                   .data.repository.pullRequest.timelineItems.nodes as $e |
                   ($e|length)>=2 and
@@ -93,7 +112,7 @@ jobs:
                   $e[-1].reason=="failed_checks"
                 ' <<<"$ev" >/dev/null; then
                   # Re-read the current head immediately before writing.
-                  [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/2" --jq .head.sha)" == "$known" ]] || exit 0
+                  [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq .head.sha)" == "$known" ]] || exit 0
                   set_status "$known" failure 'Merge Queue failed; update branch or submit a fix'
                   exit 0
                 fi
