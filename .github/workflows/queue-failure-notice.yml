@@ -1,0 +1,87 @@
+name: Merge queue failure notice
+on:
+  workflow_run:
+    workflows: ["Combination CI"]
+    types: [completed]
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+concurrency:
+  group: mq-failure-notice-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+jobs:
+  notify:
+    if: >-
+      github.repository == 'deer-flow/merge-queue-playground' &&
+      github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      # No checkout, PR-controlled scripts, artifacts, or caches in this job.
+      - name: Verify native queue failure and update PR notice
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .repository.full_name == $repo and .head_repository.full_name == $repo and
+            .event == "merge_group" and .conclusion == "failure" and
+            .workflow_id == 469298703 and .path == ".github/workflows/ci.yml"
+          ' <<<"$run" >/dev/null
+          branch=$(jq -er .head_branch <<<"$run")
+          group=$(jq -er .head_sha <<<"$run")
+          started=$(jq -er .created_at <<<"$run")
+          if [[ ! "$branch" =~ ^gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})$ ]] ||
+             [[ ! "$group" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Not a verified native merge group'; exit 0
+          fi
+          # The second pattern above can overwrite BASH_REMATCH; extract only
+          # the validated platform-generated branch's numeric PR component.
+          pr_number=$(cut -d/ -f3 <<<"$branch" | cut -d- -f2)
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .base.ref == "main" and .base.repo.full_name == $repo
+          ' <<<"$pr" >/dev/null || exit 0
+          author=$(jq -er .user.login <<<"$pr")
+          [[ "$author" =~ ^[A-Za-z0-9-]+$ ]] || exit 0
+          # The removal occurs asynchronously after the CI run ends.
+          # Require a native failed_checks event for this same enqueue cycle.
+          confirmed=false
+          for _ in $(seq 1 12); do
+            # shellcheck disable=SC2016
+            ev=$(gh api graphql -f query='query($num:Int!){repository(owner:"deer-flow",name:"merge-queue-playground"){pullRequest(number:$num){timelineItems(last:20,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}' -F num="$pr_number")
+            if jq -e --arg started "$started" '
+              .data.repository.pullRequest.timelineItems.nodes as $e |
+              ($e|length)>=2 and
+              $e[-2].__typename == "AddedToMergeQueueEvent" and
+              $e[-2].createdAt <= $started and
+              $e[-1].__typename == "RemovedFromMergeQueueEvent" and
+              $e[-1].createdAt >= $started and
+              $e[-1].reason == "failed_checks"
+            ' <<<"$ev" >/dev/null; then
+              confirmed=true; break
+            fi
+            sleep 5
+          done
+          if [[ "$confirmed" != true ]]; then
+            echo 'No unambiguous native failed_checks removal; no comment.'; exit 0
+          fi
+          marker='<!-- merge-queue-failure-notice -->'
+          # shellcheck disable=SC2016
+          body=$(printf '%s\n\n@%s **Merge Queue validation failed.** Your PR was automatically removed from the queue after required combination checks failed.\n\n- [Failed combination CI](https://github.com/%s/actions/runs/%s)\n- Tested merge-group commit: `%s`\n\nPlease update the branch against the latest main, reproduce and fix the failing check, then request review and re-enter the queue. The original PR checks may still be green.\n' "$marker" "$author" "$GITHUB_REPOSITORY" "$RUN_ID" "$group")
+          comments=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr_number/comments?per_page=100" --paginate --slurp)
+          # shellcheck disable=SC2016
+          existing=$(jq -r --arg m "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and (.body|startswith($m)))] | last | .id // empty' <<<"$comments")
+          if [[ -n "$existing" ]]; then
+            old=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$existing" --jq .body)
+            [[ "$old" == "$body" ]] && exit 0
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -f body="$body" --jq .html_url
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$pr_number/comments" -f body="$body" --jq .html_url
+          fi
