@@ -1,40 +1,45 @@
 name: Demo enqueue request
 on:
-  pull_request_target:
-    types: [labeled]
+  issue_comment:
+    types: [created]
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 jobs:
   enqueue:
-    # Demo only: only the owner can request automation on the two fixed branches.
-    # No checkout or execution of PR-controlled code in this privileged job.
+    # Demo-only authorization: do not execute or check out PR-controlled code.
+    # The workflow comes from the default branch, not the PR branch.
     if: >-
       github.repository == 'deer-flow/merge-queue-playground' &&
+      github.event.issue.pull_request != null &&
       github.event.sender.id == 1246139 &&
-      github.event.label.name == 'merge-ready' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.base.ref == 'main' &&
-      (github.event.pull_request.head.ref == 'demo/lower-capacity' ||
-       github.event.pull_request.head.ref == 'demo/raise-demand') &&
-      github.event.pull_request.draft == false
+      startsWith(github.event.comment.body, '/merge ')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
       GH_TOKEN: ${{ github.token }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-      PR_ID: ${{ github.event.pull_request.node_id }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      COMMENT_BODY: ${{ github.event.comment.body }}
     steps:
-      - name: Verify current authorization and enqueue exact head
+      - name: Validate exact authorization and enqueue
         shell: bash
         run: |
           set -euo pipefail
+          if [[ ! "$COMMENT_BODY" =~ ^/merge\ ([0-9a-f]{40})$ ]]; then
+            echo 'Expected /merge followed by the exact 40-character PR head SHA.'
+            exit 1
+          fi
+          expected="${BASH_REMATCH[1]}"
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
-          jq -e --arg sha "$EXPECTED_HEAD" --arg repo "$GITHUB_REPOSITORY" '
+          jq -e --arg sha "$expected" --arg repo "$GITHUB_REPOSITORY" '
             .state == "open" and .draft == false and .head.sha == $sha and
             .head.repo.full_name == $repo and .base.ref == "main" and
-            any(.labels[]; .name == "merge-ready") and
+            (.head.ref == "demo/lower-capacity" or .head.ref == "demo/raise-demand") and
             (any(.labels[]; .name == "hold" or .name == "do-not-merge") | not)
           ' <<<"$pr" >/dev/null
-          gh api graphql -f query='mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id}}}' -f id="$PR_ID" -f head="$EXPECTED_HEAD"
+          node=$(jq -er .node_id <<<"$pr")
+          # The label is a display aid, never a substitute for this exact-head command.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=ready-for-merge' --silent
+          # shellcheck disable=SC2016
+          gh api graphql -f query='mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id}}}' -f id="$node" -f head="$expected"
