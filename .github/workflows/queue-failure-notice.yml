@@ -6,8 +6,8 @@ on:
 permissions:
   actions: read
   contents: read
-  issues: write
-  pull-requests: read
+  issues: read
+  pull-requests: write
 concurrency:
   group: mq-failure-notice-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
