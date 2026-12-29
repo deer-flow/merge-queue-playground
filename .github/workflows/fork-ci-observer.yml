@@ -1,36 +1,36 @@
 name: Fork CI pilot observer
 on:
-  pull_request_target:
-    branches: [fork-ci-pilot-base]
-    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [fork-ci-pilot-observe]
 permissions:
   contents: read
   pull-requests: read
   statuses: write
-concurrency:
-  group: fork-ci-pilot-observer-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   observe:
-    if: >-
-      github.repository == 'deer-flow/merge-queue-playground' &&
-      github.event.pull_request.head.repo.id == 1512759443 &&
-      startsWith(github.event.pull_request.head.ref, 'fork-ci-pilot/')
+    if: github.repository == 'deer-flow/merge-queue-playground'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: [10, 11, 12, 13]
     runs-on: ubuntu-latest
     timeout-minutes: 4
     env:
       GH_TOKEN: ${{ github.token }}
-      PR: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR: ${{ matrix.pr }}
       FORK: zhfeng/merge-queue-playground
     steps:
       - name: Verify Fork CI evidence and independently check merged values
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR" =~ ^[0-9]+$ ]]
           pr_info() { gh api "repos/$GITHUB_REPOSITORY/pulls/$PR"; }
+          pr=$(pr_info)
+          jq -e '.state=="open" and .head.repo.id==1512759443 and .base.ref=="fork-ci-pilot-base" and (.head.ref|startswith("fork-ci-pilot/"))' <<<"$pr" >/dev/null
+          HEAD_SHA=$(jq -er .head.sha <<<"$pr")
+          BASE_SHA=$(jq -er .base.sha <<<"$pr")
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           current() {
             pr_info | jq -e --arg sha "$HEAD_SHA" --arg base "$BASE_SHA" '.state=="open" and .head.sha==$sha and .head.repo.id==1512759443 and .base.ref=="fork-ci-pilot-base" and .base.sha==$base' >/dev/null
           }
