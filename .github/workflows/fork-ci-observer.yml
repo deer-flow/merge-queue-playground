@@ -1,0 +1,93 @@
+name: Fork CI pilot observer
+on:
+  pull_request_target:
+    branches: [fork-ci-pilot-base]
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+concurrency:
+  group: fork-ci-pilot-observer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  observe:
+    if: >-
+      github.repository == 'deer-flow/merge-queue-playground' &&
+      github.event.pull_request.head.repo.id == 1512759443 &&
+      startsWith(github.event.pull_request.head.ref, 'fork-ci-pilot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      FORK: zhfeng/merge-queue-playground
+    steps:
+      - name: Verify Fork CI evidence and independently check merged values
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr_info() { gh api "repos/$GITHUB_REPOSITORY/pulls/$PR"; }
+          current() {
+            pr_info | jq -e --arg sha "$HEAD_SHA" --arg base "$BASE_SHA" '.state=="open" and .head.sha==$sha and .head.repo.id==1512759443 and .base.ref=="fork-ci-pilot-base" and .base.sha==$base' >/dev/null
+          }
+          report() {
+            current || { echo "Stale PR head/base; no status written"; exit 0; }
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context="$1" -f state="$2" -f description="$3" -f target_url="$4" --jq '{context,state,description,target_url}'
+          }
+          public_api() {
+            gh api "$1" 2>/dev/null || curl -fsS --max-time 15 "https://api.github.com/$1"
+          }
+          url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          path=.github/workflows/fork-ci-pilot.yml
+          expected=$(gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=$BASE_SHA" --jq .sha)
+          actual=$(public_api "repos/$FORK/contents/$path?ref=$HEAD_SHA" | jq -r '.sha // empty') || actual=""
+          # This is advisory evidence, not the trusted merge gate.
+          if [[ "$actual" != "$expected" ]]; then
+            report fork-ci-pilot/evidence failure 'Fork workflow differs from approved recipe or is missing' "$url"
+          else
+            result=""
+            run_url="$url"
+            for _ in $(seq 1 12); do
+              runs=$(public_api "repos/$FORK/actions/workflows/fork-ci-pilot.yml/runs?head_sha=$HEAD_SHA&event=push&per_page=10") || runs='{}'
+              run=$(jq -c --arg sha "$HEAD_SHA" '[.workflow_runs[]? | select(.head_sha==$sha and .event=="push" and .head_repository.id==1512759443 and .repository.id==1512759443)] | sort_by(.run_number,.run_attempt) | last // {}' <<<"$runs")
+              status=$(jq -r '.status // empty' <<<"$run")
+              if [[ "$status" == completed ]]; then
+                result=$(jq -r '.conclusion // empty' <<<"$run")
+                run_id=$(jq -r '.id' <<<"$run")
+                [[ "$run_id" =~ ^[0-9]+$ ]] || exit 1
+                run_url="https://github.com/$FORK/actions/runs/$run_id"
+                break
+              fi
+              sleep 5
+            done
+            if [[ "$result" == success ]]; then
+              report fork-ci-pilot/evidence success 'Fork reported success on exact head; advisory only' "$run_url"
+            else
+              report fork-ci-pilot/evidence failure "Fork CI not successful: ${result:-missing or pending}" "$run_url"
+            fi
+          fi
+          # Independent trusted test: only read two data files from the actual
+          # candidate merge SHA; never check out or execute fork code/artifacts.
+          merged=""
+          for _ in $(seq 1 6); do
+            pr=$(pr_info)
+            merged=$(jq -r 'if .mergeable==true then .merge_commit_sha // empty else "" end' <<<"$pr")
+            [[ "$merged" =~ ^[0-9a-f]{40}$ ]] && break
+            sleep 2
+          done
+          if [[ ! "$merged" =~ ^[0-9a-f]{40}$ ]]; then
+            report fork-ci-pilot/trusted-demo failure 'Candidate merge unavailable' "$url"
+            exit 0
+          fi
+          capacity=$(gh api "repos/$GITHUB_REPOSITORY/contents/capacity.txt?ref=$merged" --jq .content | base64 -d)
+          demand=$(gh api "repos/$GITHUB_REPOSITORY/contents/demand.txt?ref=$merged" --jq .content | base64 -d)
+          # Strictly bounded decimal data, never evaluated as code.
+          if [[ "$capacity" =~ ^[0-9]{1,4}$ && "$demand" =~ ^[0-9]{1,4}$ ]] && (( 10#$demand <= 10#$capacity )); then
+            report fork-ci-pilot/trusted-demo success "Trusted combination passed ($merged)" "$url"
+          else
+            report fork-ci-pilot/trusted-demo failure "Trusted combination failed ($merged)" "$url"
+          fi

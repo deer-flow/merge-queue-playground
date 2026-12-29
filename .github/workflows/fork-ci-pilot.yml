@@ -1,0 +1,14 @@
+name: Fork CI pilot
+on:
+  push:
+    branches: ['fork-ci-pilot/**']
+permissions:
+  contents: read
+jobs:
+  fork-test:
+    if: github.repository == 'zhfeng/merge-queue-playground'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 -m unittest -v
