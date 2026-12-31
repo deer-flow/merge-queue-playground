@@ -1,0 +1,111 @@
+name: Isolated real DeerFlow PR replay
+on:
+  push:
+    branches: ['replay/real-pr-pilot-20261231']
+    paths: ['.github/workflows/real-pr-replay.yml']
+permissions: {}
+concurrency:
+  group: real-pr-replay-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  replay:
+    if: github.repository == 'deer-flow/merge-queue-playground'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        phase: [before, merged]
+        case:
+          - pr: 9896
+            kind: docs
+            base: 317f7affa32da3d861b20790e6eaaae2c0441a05
+            head: 0d2706044e3f4a7477812e014577fbd312187d4b
+            merged: 8b4903f113b6bc13946ac71c524939c526313b4d
+          - pr: 9981
+            kind: skillscan
+            base: eb72216472fd4331d278995efaff8acc977d22c9
+            head: d6691d4a9d69044ad3ceb7ec0a52eb4812f0d1a5
+            merged: bb78b6d65010565d93c09bc05d86e3e5fdd68116
+          - pr: 9829
+            kind: sqlite
+            base: 801ae95b98fd2b16163cd41056fb7abc30aeb66a
+            head: 9a32b67dadae6927484f93b460a1e07dbe1363a1
+            merged: afb54d2223fd38217d810af6dfbd2b7d8cd61d62
+    name: PR ${{ matrix.case.pr }} / ${{ matrix.phase }}
+    env:
+      BASE: ${{ matrix.case.base }}
+      PR_HEAD: ${{ matrix.case.head }}
+      MERGED: ${{ matrix.case.merged }}
+      KIND: ${{ matrix.case.kind }}
+      PHASE: ${{ matrix.phase }}
+      PR_NUMBER: ${{ matrix.case.pr }}
+      UV_NO_PROGRESS: '1'
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - name: Fetch public merged history without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sha in "$BASE" "$PR_HEAD" "$MERGED"; do [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; done
+          mkdir -p evidence
+          git init -q -b replay history
+          git -C history remote add origin https://github.com/bytedance/deer-flow.git
+          git -C history -c credential.helper= fetch --no-tags --depth=1 origin "$BASE" "$MERGED"
+          test "$(git -C history cat-file -p "$MERGED" | sed -n 's/^parent //p')" = "$BASE"
+          git -C history diff --name-status "$BASE" "$MERGED" | tee evidence/changes.txt
+          target="$BASE"
+          if [[ "$PHASE" == merged ]]; then target="$MERGED"; fi
+          git -C history checkout --detach "$target"
+          test "$(git -C history rev-parse HEAD)" = "$target"
+          printf 'upstream=bytedance/deer-flow\npr=%s\npr_head_at_capture=%s\nactual_merge_parent=%s\nmerged=%s\ncheckout=%s\nphase=%s\n' "$PR_NUMBER" "$PR_HEAD" "$BASE" "$MERGED" "$target" "$PHASE" | tee evidence/provenance.txt
+          # Only previously merged, fixed commits are executed. For the
+          # security regression, run the *same* merged test file on both
+          # snapshots; a before-test failure is evidence, not a gate.
+          if [[ "$KIND" == skillscan && "$PHASE" == before ]]; then
+            git -C history show "$MERGED:backend/tests/test_skillscan_native.py" > history/backend/tests/test_skillscan_native.py
+            printf 'test_overlay=%s:backend/tests/test_skillscan_native.py\n' "$MERGED" >> evidence/provenance.txt
+          fi
+          sha256sum history/backend/uv.lock >> evidence/provenance.txt
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: '0.11.1'
+          enable-cache: false
+      - name: Install historical lockfile
+        working-directory: history/backend
+        run: uv sync --locked --group dev
+      - name: Targeted real upstream tests
+        working-directory: history/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$KIND" in
+            docs) tests=(--noconftest tests/test_agent_guidance_check.py);;
+            skillscan) tests=(tests/test_skillscan_native.py);;
+            sqlite) tests=(tests/test_subagent_batch_service.py);;
+            *) exit 2;;
+          esac
+          start=$(date +%s)
+          set +e
+          uv run --no-sync pytest -q "${tests[@]}" --junitxml="$GITHUB_WORKSPACE/evidence/junit.xml"
+          code=$?
+          set -e
+          elapsed=$(($(date +%s)-start))
+          printf 'pytest_exit=%s\nelapsed_seconds=%s\n' "$code" "$elapsed" | tee "$GITHUB_WORKSPACE/evidence/result.txt"
+          printf '### PR #%s / %s\n- SHA: `%s`\n- pytest exit: %s\n- elapsed: %ss\n' "$PR_NUMBER" "$PHASE" "$(git rev-parse HEAD)" "$code" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+          # A test failure on the historical parent is legitimate; collection
+          # or infrastructure errors and all merged failures remain failures.
+          if [[ "$PHASE" == before && "$code" == 1 ]]; then exit 0; fi
+          exit "$code"
+      - name: Save only replay evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: replay-${{ matrix.case.pr }}-${{ matrix.phase }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
