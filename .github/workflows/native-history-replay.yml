@@ -1,0 +1,138 @@
+name: Historical native queue comparison
+on:
+  pull_request:
+    branches:
+      - replay/native-queue-real-20261231
+      - replay/native-queue-combo-20261231
+      - replay/native-queue-negative-20261231
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+concurrency:
+  group: historical-queue-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+env:
+  UV_NO_PROGRESS: '1'
+  UV_PYTHON_DOWNLOADS: never
+jobs:
+  focused:
+    if: >-
+      github.repository == 'deer-flow/merge-queue-playground' &&
+      ((github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+        (github.event.pull_request.head.repo.full_name == 'deer-flow/merge-queue-playground' ||
+         github.event.pull_request.head.repo.full_name == 'zhfeng/merge-queue-playground')) ||
+       (github.event_name == 'merge_group' &&
+        startsWith(github.event.merge_group.base_ref, 'refs/heads/replay/native-queue-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 replay/materialize.py --history history --evidence evidence
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: '0.11.1'
+          enable-cache: false
+      - name: Install pinned public backend dependencies
+        working-directory: history/backend
+        run: uv sync --locked --group dev --extra postgres
+      - name: Run rolling regression set
+        run: bash replay/run-tests.sh focused
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: focused-${{ github.sha }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+  full:
+    if: >-
+      github.repository == 'deer-flow/merge-queue-playground' &&
+      ((github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+        github.event.pull_request.base.ref == 'replay/native-queue-negative-20261231' &&
+        github.event.pull_request.head.repo.full_name == 'deer-flow/merge-queue-playground') ||
+       (github.event_name == 'merge_group' &&
+        startsWith(github.event.merge_group.base_ref, 'refs/heads/replay/native-queue-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: deerflow
+          POSTGRES_PASSWORD: deerflow
+          POSTGRES_DB: deerflow_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 10s
+          --health-timeout 5s --health-retries 5
+    env:
+      DEERFLOW_TEST_WORKFLOW_POSTGRES: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+      DEDUPE_TEST_POSTGRES_URL: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+      DEERFLOW_TEST_HELM_POSTGRES: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 replay/materialize.py --history history --evidence evidence
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          version: '0.11.1'
+          enable-cache: false
+      - name: Install pinned public backend dependencies
+        working-directory: history/backend
+        run: uv sync --locked --group dev --extra postgres
+      - name: Run historical offline core tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bash replay/run-tests.sh full "$SHARD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: full-${{ matrix.shard }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+  historical-gate:
+    if: >-
+      always() && github.repository == 'deer-flow/merge-queue-playground' &&
+      ((github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+       (github.event_name == 'merge_group' &&
+        startsWith(github.event.merge_group.base_ref, 'refs/heads/replay/native-queue-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    needs: [focused, full]
+    env:
+      FOCUSED_RESULT: ${{ needs.focused.result }}
+      FULL_RESULT: ${{ needs.full.result }}
+      EVENT: ${{ github.event_name }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - run: |
+          set -euo pipefail
+          test "$FOCUSED_RESULT" = success
+          if [[ "$EVENT" == merge_group || "$BASE_REF" == replay/native-queue-negative-20261231 ]]; then
+            test "$FULL_RESULT" = success
+          else
+            test "$FULL_RESULT" = skipped
+          fi
